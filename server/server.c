@@ -229,7 +229,10 @@ void* client_thread(void* args) {
       client->buffer[offset] = '\0';
       printf("<%s>\n", temp);
     }
-
+    if (offset == BUFFER_SIZE - 1) {
+      printf("error: message is too long!\n");
+      break;
+    }
   }
 
 
@@ -245,7 +248,9 @@ void* client_thread(void* args) {
 void server_run(server_t* self) {
   while (server_is_running(self)) {
     int client_socket = server_accept(self);
-    if (self->sem.__align > 0) printf("Waiting for client to connect... \n");
+    int sem_val;
+    sem_getvalue(&self->sem, &sem_val); 
+    if (sem_val > 0) printf("Waiting for client to connect... \n");
     if (client_socket < 0) {
       if (errno == EAGAIN || errno == EWOULDBLOCK) {
         // Timeout passed and no client has connected!
