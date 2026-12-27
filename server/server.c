@@ -1,4 +1,5 @@
 #include <errno.h>
+#include <signal.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,7 +17,7 @@
 #define ADDRESS "127.0.0.1"
 #define PORT 20193
 #define BUFFER_SIZE 1024
-#define CLIENTS 1
+#define CLIENTS 2
 #define CAP_FULL_MESSAGE "Sorry capacity is full! Try again later...\n"
 
 void error(const char* message) {
@@ -24,19 +25,56 @@ void error(const char* message) {
   exit(EXIT_FAILURE);
 }
 
-enum state {
+typedef enum state {
   IDLE = 0,
   RUNNING = 1,
   ENDED = 2
-};
+} state;
+
+typedef struct server server_t;
 
 typedef struct {
+  int id;
+  int socket_fd;
+  state state;
+  pthread_t thread;
+  server_t* server;
+  char buffer[BUFFER_SIZE];
+} client_t;
+
+struct server {
   bool running;
   pthread_mutex_t mutex;
+  sem_t sem;
   int passive_socket;
   socklen_t address_len;
   struct sockaddr_in address;
-} server_t;
+  pthread_t keyboard_thread;
+  client_t clients[CLIENTS];
+  pthread_mutex_t clients_mutex[CLIENTS];
+};
+
+state get_state_client(server_t* server, int id) {
+  state s;
+  pthread_mutex_lock(&server->clients_mutex[id]);
+  s = server->clients[id].state;
+  pthread_mutex_unlock(&server->clients_mutex[id]);
+  return s;
+}
+
+int get_client_index(server_t* self) {
+  for (int i = 0; i < CLIENTS; i++) {
+    enum state s = get_state_client(self, i);
+    if (s == ENDED || s == IDLE) {
+      if (s == ENDED)
+        pthread_join(self->clients[i].thread, NULL);
+      return i;
+    }
+  }
+  return -1;
+}
+
+
 
 void bind_server(server_t* self) {
   if (bind(self->passive_socket, (struct sockaddr*)&self->address, sizeof(self->address)) == -1) {
@@ -70,6 +108,11 @@ void init_server_socket(server_t* self) {
 
 void init_server(server_t* self) {
   self->running = false;
+  for (int i = 0; i < CLIENTS; i++) {
+    pthread_mutex_init(&self->clients_mutex[i], NULL);
+    self->clients[i].state = IDLE;
+    self->clients[i].server = self;
+  }
   pthread_mutex_init(&self->mutex, NULL);
   self->address_len = sizeof(self->address);
   memset(&self->address, 0, self->address_len);
@@ -78,7 +121,7 @@ void init_server(server_t* self) {
   }
   self->address.sin_family = AF_INET;
   self->address.sin_port = htons(PORT);
-
+  sem_init(&self->sem, 0, CLIENTS);
   init_server_socket(self);
   bind_server(self);
   if (listen(self->passive_socket, 1) == -1) {
@@ -98,22 +141,11 @@ bool server_is_running(server_t* self) {
   return running;
 }
 
-void start_server(server_t* self) {
-  pthread_mutex_lock(&self->mutex);
-  self->running = true;
-  pthread_mutex_unlock(&self->mutex);
-}
-
 void stop_server(server_t* self) {
   pthread_mutex_lock(&self->mutex);
   self->running = false;
   pthread_mutex_unlock(&self->mutex);
 
-}
-
-void destroy_server(server_t* self) {
-  pthread_mutex_destroy(&self->mutex);
-  close(self->passive_socket);
 }
 
 void* keyboard_thread(void* args) {
@@ -128,10 +160,78 @@ void* keyboard_thread(void* args) {
   return NULL;
 }
 
+void start_server(server_t* self) {
+  pthread_mutex_lock(&self->mutex);
+  self->running = true;
+  pthread_mutex_unlock(&self->mutex);
+  pthread_create(&self->keyboard_thread, NULL, &keyboard_thread, self);
+}
+
+
+
+
+
+void destroy_server(server_t* self) {
+  for (int i = 0; i < CLIENTS; i++) {
+    if (get_state_client(self, i) != IDLE) {
+      pthread_join(self->clients[i].thread, NULL);
+    }
+    pthread_mutex_destroy(&self->clients_mutex[i]);
+  }
+
+  pthread_mutex_destroy(&self->mutex);
+  sem_destroy(&self->sem);
+  close(self->passive_socket);
+}
+
+
+
+void change_state_client(client_t* client, enum state state) {
+  pthread_mutex_lock(&client->server->clients_mutex[client->id]);
+  client->state = state;
+  pthread_mutex_unlock(&client->server->clients_mutex[client->id]);;
+}
+
+
+
+void init_client(client_t* self, int id, int fd) {
+  self->id = id;
+  self->socket_fd = fd;
+  change_state_client(self, RUNNING);
+}
+
+void* client_thread(void* args) {
+  client_t* client = (client_t*)args;
+  printf("New client has connected!\n");
+
+  int len;
+  while (server_is_running(client->server)) {
+    len = read(client->socket_fd, client->buffer, BUFFER_SIZE - 1);
+    if (len == -1) {
+      if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
+      break;
+    }
+    else if (len == 0) {
+      break;
+    }
+    client->buffer[len] = '\0';
+    printf("%s", client->buffer);
+  }
+
+
+  printf("Closing client!\n");
+  close(client->socket_fd);
+  change_state_client(client, ENDED);
+  sem_post(&client->server->sem);
+  return NULL;
+}
+
+
+
 void server_run(server_t* self) {
   while (server_is_running(self)) {
     int client_socket = server_accept(self);
-    printf("Waiting for client to connect... \n");
+    if (self->sem.__align > 0) printf("Waiting for client to connect... \n");
     if (client_socket < 0) {
       if (errno == EAGAIN || errno == EWOULDBLOCK) {
         // Timeout passed and no client has connected!
@@ -140,25 +240,38 @@ void server_run(server_t* self) {
       error("accept: there was an error when accept()\n");
     }
     else {
-      printf("New client has connected!\n");
+      if (sem_trywait(&self->sem) == 0) {
+        int id = get_client_index(self);
+        init_client(&self->clients[id], id, client_socket);
+        if (pthread_create(&self->clients[id].thread, NULL, &client_thread, &self->clients[id]) != 0) {
+          close(client_socket);
+          change_state_client(&self->clients[id], IDLE);
+          sem_post(&self->sem);
+        }
+      }
+      else {
+        if (write(client_socket, CAP_FULL_MESSAGE, strlen(CAP_FULL_MESSAGE)) == -1) {
+          perror("write\n");
+        }
+        close(client_socket);
+      }
     }
-    close(client_socket);
+
   }
+
+  pthread_join(self->keyboard_thread, NULL);
 }
 
 int main() {
+  signal(SIGPIPE, SIG_IGN);
   printf("App has started!\n");
-
   server_t server;
   init_server(&server);
 
-  pthread_t keyboard_th;
   start_server(&server);
-  pthread_create(&keyboard_th, NULL, &keyboard_thread, &server);
 
   server_run(&server);
-
-  pthread_join(keyboard_th, NULL);
+  printf("Destroying server\n");
   destroy_server(&server);
   return 0;
 }
