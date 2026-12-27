@@ -205,8 +205,9 @@ void* client_thread(void* args) {
   printf("New client has connected!\n");
 
   int len;
+  int offset = 0;
   while (server_is_running(client->server)) {
-    len = read(client->socket_fd, client->buffer, BUFFER_SIZE - 1);
+    len = read(client->socket_fd, client->buffer + offset, BUFFER_SIZE - offset - 1);
     if (len == -1) {
       if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
       break;
@@ -214,8 +215,21 @@ void* client_thread(void* args) {
     else if (len == 0) {
       break;
     }
-    client->buffer[len] = '\0';
-    printf("%s", client->buffer);
+
+    char* c;
+    offset += len;
+    client->buffer[offset] = '\0';
+    while ((c = strchr(client->buffer, '\n')) != NULL) {
+      int size = c - client->buffer;
+      char temp[++size];
+      offset -= size;
+      memcpy(temp, client->buffer, size);
+      memmove(client->buffer, (client->buffer + size), offset);
+      temp[size - 1] = '\0';
+      client->buffer[offset] = '\0';
+      printf("<%s>\n", temp);
+    }
+
   }
 
 
