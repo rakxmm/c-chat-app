@@ -16,10 +16,13 @@
 
 #define ADDRESS "127.0.0.1"
 #define PORT 20193
-#define BUFFER_SIZE 1024
+#define MAX_MESSAGE_SIZE 1024
+#define BUFFER_SIZE 10
 #define CLIENTS 2
 #define CAP_FULL_MESSAGE "Sorry capacity is full! Try again later...\n"
 #define UNKNOWN_MESSAGE "Sorry unknown command!\n"
+#define OK_MESSAGE "Ok\n"
+#define TOO_LONG_MESSAGE "Error: message is too long!\n"
 #define MSG "MSG"
 #define QUIT "QUIT"
 #define MSG "MSG"
@@ -27,6 +30,38 @@
 void error(const char* message) {
   perror(message);
   exit(EXIT_FAILURE);
+}
+
+typedef struct {
+  char* text;
+  size_t size;
+} string_t;
+
+void string_init(string_t* self, const char* text) {
+  self->size = strlen(text);
+  self->text = malloc(self->size + 1);
+  if (self->text == NULL) {
+    error("string_init\n");
+  }
+  memcpy(self->text, text, self->size + 1);
+}
+
+void string_destroy(string_t* self) {
+  self->size = 0;
+  free(self->text);
+  self->text = NULL;
+}
+
+int string_append(string_t* self, const char* text) {
+  size_t text_size = strlen(text);
+  char* temp = realloc(self->text, self->size + text_size + 1);
+  if (temp == NULL) {
+    return -1;
+  }
+  memcpy(temp + self->size, text, text_size + 1);
+  self->text = temp;
+  self->size += text_size;
+  return 0;
 }
 
 typedef enum state {
@@ -43,7 +78,7 @@ typedef struct {
   state state;
   pthread_t thread;
   server_t* server;
-  char buffer[BUFFER_SIZE];
+  char buffer[MAX_MESSAGE_SIZE];
 } client_t;
 
 struct server {
@@ -57,6 +92,69 @@ struct server {
   client_t clients[CLIENTS];
   pthread_mutex_t clients_mutex[CLIENTS];
 };
+
+typedef struct {
+  int client_id;
+  string_t text;
+} message_t;
+
+typedef struct {
+  message_t buffer[BUFFER_SIZE];
+  size_t head;
+  size_t tail;
+  size_t count;
+  pthread_mutex_t mutex;
+  pthread_cond_t not_empty;
+  pthread_cond_t not_full;
+} buffer_t;
+
+void init_buffer(buffer_t* self) {
+  self->head = self->tail = self->count = 0;
+  pthread_mutex_init(&self->mutex, NULL);
+  pthread_cond_init(&self->not_empty, NULL);
+  pthread_cond_init(&self->not_full, NULL);
+}
+
+void destroy_buffer(buffer_t* self) {
+  pthread_mutex_lock(&self->mutex);
+  for (int i = 0; i < self->count; i++) {
+    string_destroy(&self->buffer[self->tail].text);
+    self->tail = (self->tail + 1) % BUFFER_SIZE;
+  }
+
+  pthread_mutex_unlock(&self->mutex);
+  pthread_mutex_destroy(&self->mutex);
+  pthread_cond_destroy(&self->not_empty);
+  pthread_cond_destroy(&self->not_full);
+}
+
+void push_message(buffer_t* self, message_t message) {
+  pthread_mutex_lock(&self->mutex);
+  while (self->count == BUFFER_SIZE) {
+    pthread_cond_wait(&self->not_full, &self->mutex);
+  }
+
+  self->buffer[self->head] = message;
+  self->count++;
+  self->head = (self->head + 1) % BUFFER_SIZE;
+
+  pthread_mutex_unlock(&self->mutex);
+  pthread_cond_broadcast(&self->not_empty);
+}
+
+int pop_message(buffer_t* self, message_t* out) {
+  pthread_mutex_lock(&self->mutex);
+  while (self->count == 0) {
+    pthread_cond_wait(&self->not_empty, &self->mutex);
+  }
+
+  *out = self->buffer[self->tail];
+  self->count--;
+  self->tail = (self->tail + 1) % BUFFER_SIZE;
+
+  pthread_mutex_unlock(&self->mutex);
+  pthread_cond_broadcast(&self->not_full);
+}
 
 state get_state_client(server_t* server, int id) {
   state s;
@@ -172,9 +270,6 @@ void start_server(server_t* self) {
 }
 
 
-
-
-
 void destroy_server(server_t* self) {
   for (int i = 0; i < CLIENTS; i++) {
     if (get_state_client(self, i) != IDLE) {
@@ -250,7 +345,7 @@ void* client_thread(void* args) {
   bool interrupt = false;
   while (server_is_running(client->server)) {
     if (interrupt) break;
-    len = read(client->socket_fd, client->buffer + offset, BUFFER_SIZE - offset - 1);
+    len = read(client->socket_fd, client->buffer + offset, MAX_MESSAGE_SIZE - offset - 1);
     if (len == -1) {
       if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
       break;
@@ -273,6 +368,8 @@ void* client_thread(void* args) {
       int response = execute_command(temp, client);
       if (response == 1) {
         interrupt = true;
+        write(client->socket_fd, OK_MESSAGE, strlen(OK_MESSAGE));
+        break;
       }
       else {
         if (response == -1) {
@@ -280,11 +377,13 @@ void* client_thread(void* args) {
         }
         else {
           // message was sent!
+          write(client->socket_fd, OK_MESSAGE, strlen(OK_MESSAGE));
         }
       }
     }
-    if (offset == BUFFER_SIZE - 1) {
-      printf("error: message is too long!\n");
+    if (offset == MAX_MESSAGE_SIZE - 1) {
+      printf(TOO_LONG_MESSAGE);
+      write(client->socket_fd, TOO_LONG_MESSAGE, strlen(TOO_LONG_MESSAGE));
       break;
     }
   }

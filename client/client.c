@@ -13,7 +13,7 @@
 #include <signal.h>
 #include <sys/time.h>
 
-#define BUFFER_SIZE 1024
+#define MAX_MESSAGE_SIZE 1024
 
 void error(const char* message) {
   perror(message);
@@ -23,7 +23,7 @@ void error(const char* message) {
 typedef struct {
   int fd;
   struct sockaddr_in address;
-  char buffer[BUFFER_SIZE];
+  char buffer[MAX_MESSAGE_SIZE];
   pthread_t reading_thread;
   bool running;
   pthread_mutex_t mutex;
@@ -47,7 +47,7 @@ void* reading_thread(void* args) {
   client_t* client = (client_t*)args;
   int len;
   while (client_is_running(client)) {
-    len = read(client->fd, client->buffer, BUFFER_SIZE - 1);
+    len = read(client->fd, client->buffer, MAX_MESSAGE_SIZE - 1);
     if (len > 0) {
       client->buffer[len] = '\0';
       printf("%s", client->buffer);
@@ -71,7 +71,7 @@ void set_client_timeout(client_t* self, struct timeval tv) {
 
 void init_client(client_t* self, char* address, char* port) {
 
-  memset(&self->buffer, 0, BUFFER_SIZE);
+  memset(&self->buffer, 0, MAX_MESSAGE_SIZE);
   memset(&self->address, 0, sizeof(self->address));
   self->address.sin_port = htons(atoi(port));
   self->address.sin_family = AF_INET;
@@ -127,7 +127,7 @@ int main(int argc, char* argv[])
 
   connect_client(&client);
 
-  char buffer[BUFFER_SIZE];
+  char buffer[MAX_MESSAGE_SIZE];
   // keyboard fd = STDIN_FILENO
   struct pollfd pfd = { .fd = STDIN_FILENO, .events = POLLIN, .revents = 0 };
   while (client_is_running(&client)) {
@@ -137,7 +137,7 @@ int main(int argc, char* argv[])
       break;
     }
     else if (p == 0) continue;
-    if (fgets(buffer, BUFFER_SIZE, stdin)) {
+    if (fgets(buffer, MAX_MESSAGE_SIZE, stdin)) {
       if (strcmp(buffer, "/quit\n") == 0) {
         break;
       }
