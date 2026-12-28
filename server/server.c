@@ -19,6 +19,10 @@
 #define BUFFER_SIZE 1024
 #define CLIENTS 2
 #define CAP_FULL_MESSAGE "Sorry capacity is full! Try again later...\n"
+#define UNKNOWN_MESSAGE "Sorry unknown command!\n"
+#define MSG "MSG"
+#define QUIT "QUIT"
+#define MSG "MSG"
 
 void error(const char* message) {
   perror(message);
@@ -200,13 +204,52 @@ void init_client(client_t* self, int id, int fd) {
   change_state_client(self, RUNNING);
 }
 
+/**
+ * When success returns non-negative number, otherwise -1.
+ * QUIT - command returns 1,
+ * MSG - command returns 0;
+ */
+int execute_command(char* line, client_t* client) {
+  int size = strlen(line);
+  char temp[size + 1];
+  char* command_end;
+  if ((command_end = strchr(line, ' ')) == NULL) {
+    // UNKNOWN COMMAND OR QUIT
+    if (strcmp(line, QUIT) == 0) {
+      // quit
+      return 1;
+    }
+    else {
+      // unknown
+      return -1;
+    }
+  }
+  int command_size = command_end - line;
+  memmove(temp, line, command_size);
+  temp[command_size] = '\0';
+  if (strcmp(temp, MSG) != 0) {
+    // UNKNOWN COMMAND
+    return -1;
+  }
+  else {
+    // MSG COMMAND
+    if (size - command_size - 1 <= 0) return -1; // not a complete MSG command
+    memmove(temp, command_end + 1, size - command_size); // text after command
+    // send MSG
+    printf("Client %d: %s\n", client->id, temp);
+    return 0;
+  }
+}
+
 void* client_thread(void* args) {
   client_t* client = (client_t*)args;
   printf("New client has connected!\n");
 
   int len;
   int offset = 0;
+  bool interrupt = false;
   while (server_is_running(client->server)) {
+    if (interrupt) break;
     len = read(client->socket_fd, client->buffer + offset, BUFFER_SIZE - offset - 1);
     if (len == -1) {
       if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
@@ -227,7 +270,18 @@ void* client_thread(void* args) {
       memmove(client->buffer, (client->buffer + size), offset);
       temp[size - 1] = '\0';
       client->buffer[offset] = '\0';
-      printf("<%s>\n", temp);
+      int response = execute_command(temp, client);
+      if (response == 1) {
+        interrupt = true;
+      }
+      else {
+        if (response == -1) {
+          write(client->socket_fd, UNKNOWN_MESSAGE, strlen(UNKNOWN_MESSAGE));
+        }
+        else {
+          // message was sent!
+        }
+      }
     }
     if (offset == BUFFER_SIZE - 1) {
       printf("error: message is too long!\n");
@@ -249,7 +303,7 @@ void server_run(server_t* self) {
   while (server_is_running(self)) {
     int client_socket = server_accept(self);
     int sem_val;
-    sem_getvalue(&self->sem, &sem_val); 
+    sem_getvalue(&self->sem, &sem_val);
     if (sem_val > 0) printf("Waiting for client to connect... \n");
     if (client_socket < 0) {
       if (errno == EAGAIN || errno == EWOULDBLOCK) {
@@ -280,6 +334,8 @@ void server_run(server_t* self) {
 
   pthread_join(self->keyboard_thread, NULL);
 }
+
+
 
 int main() {
   signal(SIGPIPE, SIG_IGN);
